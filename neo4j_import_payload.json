@@ -1,0 +1,52 @@
+[
+  {
+    "type": "node",
+    "labels": ["Term", "Protection"],
+    "properties": {
+      "abbr": "МТЗ",
+      "full_name": "Максимальная токовая защита",
+      "category": "current_protection",
+      "source_file": "dictionary.json"
+    },
+    "merge_key": "abbr" 
+  },
+  {
+    "type": "node",
+    "labels": ["Equipment"],
+    "properties": {
+      "name": "Трансформатор тока ТПЛ-10",
+      "type": "CT",
+      "voltage_class": "10 кВ",
+      "regex_pattern": "трансформатор\\s+тока\\s+[ТT][ТT]-?\\d+"
+    },
+    "merge_key": "name"
+  },
+  {
+    "type": "node",
+    "labels": ["VoltageLevel"],
+    "properties": {
+      "value": 110,
+      "label": "110 кВ",
+      "color": "green",
+      "category": "HV"
+    },
+    "merge_key": "value"
+  },
+  {
+    "type": "relationship",
+    "rel_type": "PROTECTS",
+    "start_node": {"labels": ["Protection"], "key": "abbr", "value": "МТЗ"},
+    "end_node": {"labels": ["Equipment"], "key": "name", "value": "Трансформатор тока ТПЛ-10"},
+    "properties": {
+      "source_doc": "Библия РЗА §8.1",
+      "confidence": 0.95
+    }
+  },
+  {
+    "type": "relationship",
+    "rel_type": "APPLIES_TO",
+    "start_node": {"labels": ["Protection"], "key": "abbr", "value": "МТЗ"},
+    "end_node": {"labels": ["VoltageLevel"], "key": "value", "value": 110},
+    "properties": {}
+  }
+]

@@ -43,7 +43,7 @@
   fail_if_options_file_error=false
   max_manifest_file_size=1073741824
   wal_filter=nullptr
-  create_if_missing=false
+  create_if_missing=true
   error_if_exists=false
   create_missing_column_families=false
   enable_thread_tracking=false

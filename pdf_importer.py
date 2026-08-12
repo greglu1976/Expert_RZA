@@ -1,37 +1,55 @@
-# pdf_importer.py
 import os
 import re
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Optional
-import pdfplumber
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from typing import List, Dict, Any, Optional, Set
 import hashlib
 from datetime import datetime
 
+# Зависимости для PDF
+try:
+    import pdfplumber
+except ImportError:
+    print("⚠️ pdfplumber не установлен. Установите: pip install pdfplumber")
 
-class PDFImporter:
-    """Класс для импорта и обработки PDF, TXT, DOCX документов по РЗА"""
+# Зависимости для LangChain
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+except ImportError:
+    print("⚠️ langchain-text-splitters не установлен.")
 
-    SUPPORTED_EXTENSIONS = {'.pdf', '.txt', '.text', '.docx'}
+
+class EnhancedRZAImporter:
+    """
+    Расширенный импортер документов РЗА.
+    Поддерживает:
+    1. Корректную загрузку regex из JSON (исправляет баг с обрезкой паттернов)
+    2. Извлечение классов напряжения, реле, панелей
+    3. Экспорт связей для Neo4j
+    4. Оптимизированный чанкинг для Zvec
+    """
+
     DEFAULT_THESAURUS = "rza_thesaurus.json"
 
     def __init__(self, agent=None, chunk_size=800, chunk_overlap=100, thesaurus_path: Optional[str] = None):
         self.agent = agent
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        
+        # Загрузка и компиляция тезауруса
+        self.thesaurus_raw = self._load_thesaurus(thesaurus_path)
+        self.protection_patterns = self._compile_patterns(self.thesaurus_raw, "protection_types")
+        self.equipment_patterns = self._compile_patterns(self.thesaurus_raw, "equipment_types")
+        self.voltage_patterns = self._compile_patterns(self.thesaurus_raw, "voltage_levels")
+        self.relay_patterns = self._compile_patterns(self.thesaurus_raw, "relay_types")
+        self.setting_patterns = self._compile_patterns(self.thesaurus_raw, "settings")
+        self.standard_patterns = self._compile_patterns(self.thesaurus_raw, "standards")
+        
+        self.ocr_corrections = self.thesaurus_raw.get("ocr_corrections", {}).get("replacements", {})
+        self.doc_type_keywords = self.thesaurus_raw.get("doc_types", {}).get("keywords", {})
+        self.section_markers = self.thesaurus_raw.get("section_markers", {}).get("headers", [])
 
-        # Загрузка тезауруса
-        self.thesaurus = self._load_thesaurus(thesaurus_path)
-        self.protection_patterns = self._build_protection_patterns()
-        self.equipment_patterns = self._build_equipment_patterns()
-        self.setting_patterns = self._build_setting_patterns()
-        self.standard_patterns = self._build_standard_patterns()
-        self.ocr_corrections = self.thesaurus.get("ocr_corrections", {}).get("replacements", {})
-        self.doc_type_keywords = self.thesaurus.get("doc_types", {}).get("keywords", {})
-        self.section_markers = self.thesaurus.get("section_markers", {})
-
-        # Настройки для разделения текста - оптимизированы для больших документов
+        # Инициализация сплиттера
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -39,699 +57,278 @@ class PDFImporter:
             separators=["\n\n", "\n", ". ", "! ", "? ", "; ", ", ", " ", ""],
             add_start_index=True,
         )
+        
+        # Буфер для сбора графовых связей
+        self.graph_relations_buffer = []
 
-    def _load_thesaurus(self, thesaurus_path: Optional[str] = None) -> Dict[str, Any]:
-        if thesaurus_path is None:
-            script_dir = Path(__file__).parent
-            thesaurus_path = script_dir / self.DEFAULT_THESAURUS
+    def _load_thesaurus(self, path: Optional[str]) -> Dict:
+        if path is None:
+            path = Path(__file__).parent / self.DEFAULT_THESAURUS
         else:
-            thesaurus_path = Path(thesaurus_path)
-
-        if thesaurus_path.exists():
+            path = Path(path)
+            
+        if path.exists():
             try:
-                with open(thesaurus_path, 'r', encoding='utf-8') as f:
+                with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                print(f"✅ Тезаурус загружен: {thesaurus_path}")
+                print(f"✅ Тезаурус загружен: {path.name}")
                 return data
             except Exception as e:
-                print(f"⚠️ Ошибка загрузки тезауруса: {e}. Используем fallback.")
+                print(f"❌ Ошибка загрузки тезауруса: {e}")
+        return {}
 
-        return self._fallback_thesaurus()
-
-    def _fallback_thesaurus(self) -> Dict[str, Any]:
-        return {
-            "protection_types": {"patterns": [{"abbr": r"(МТЗ|ДЗТ|ТО|ЗНН|ЗМН|ДФЗ|ОЗЗ|АПВ|УРОВ)[-\s]*[А-Я0-9]+", "name": "Защита"}]},
-            "equipment_types": {"patterns": [{"regex": r"(трансформатор|линия|двигатель|генератор|шин[ыа]|кабель)", "type": "Equipment"}]},
-            "settings": {"patterns": [{"field": "current_setting", "regex": r"(\d+[\.,]?\d*)\s*[Аа]", "unit": "А"}]},
-            "standards": {"patterns": [{"regex": r"(ГОСТ\s*[\d-]+)", "type": "ГОСТ"}]},
-            "ocr_corrections": {"replacements": {"МТ3": "МТЗ", "Д3Т": "ДЗТ"}},
-            "doc_types": {"keywords": {"settings": ["уставк"], "instruction": ["инструкц"]}},
-            "section_markers": {"headers": [], "tables": [], "formulas": []}
-        }
-
-    def _build_protection_patterns(self) -> Dict[str, str]:
-        patterns = {}
-        for item in self.thesaurus.get("protection_types", {}).get("patterns", []):
-            key = item.get("abbr", "").split("[")[0].replace("\\s*", "_").replace("-", "_")
-            if key:
-                patterns[key] = item["abbr"]
-        return patterns
-
-    def _build_equipment_patterns(self) -> Dict[str, str]:
-        patterns = {}
-        for item in self.thesaurus.get("equipment_types", {}).get("patterns", []):
-            key = item.get("type", "equipment")
-            patterns[key] = item["regex"]
-        return patterns
-
-    def _build_setting_patterns(self) -> Dict[str, str]:
-        patterns = {}
-        for item in self.thesaurus.get("settings", {}).get("patterns", []):
-            key = item.get("field", "setting")
-            patterns[key] = item["regex"]
-        return patterns
-
-    def _build_standard_patterns(self) -> List[str]:
-        return [item["regex"] for item in self.thesaurus.get("standards", {}).get("patterns", [])]
+    def _compile_patterns(self, thesaurus: Dict, category: str) -> List[Dict]:
+        """Компилирует regex из строк JSON в объекты re.Pattern"""
+        compiled = []
+        items = thesaurus.get(category, {}).get("patterns", [])
+        for item in items:
+            pattern_str = item.get("regex") or item.get("abbr")
+            if not pattern_str:
+                continue
+            try:
+                # Исправляем двойное экранирование из JSON если нужно
+                clean_pattern = pattern_str.replace("\\\\", "\\")
+                compiled.append({
+                    "pattern": re.compile(clean_pattern, re.IGNORECASE),
+                    "meta": item
+                })
+            except re.error as e:
+                print(f"⚠️ Неверный regex в {category}: {pattern_str} ({e})")
+        return compiled
 
     def _clean_text(self, text: str) -> str:
         if not text:
             return ""
-        # Объединяем разорванные слова
+        # Склеивание переносов
         text = re.sub(r"(\w+)-\s*\n\s*(\w+)", r"\1\2", text)
-        # Убираем лишние переносы
         text = re.sub(r"(?<=[а-яёa-z])\n(?=[а-яёa-z])", " ", text)
-        # Нормализуем пробелы
         text = re.sub(r"\s+", " ", text)
-        # OCR-коррекция
-        for wrong, correct in self.ocr_corrections.items():
+        
+        # OCR-коррекция (сортируем по длине ключа, чтобы длинные заменялись первыми)
+        sorted_corrections = sorted(self.ocr_corrections.items(), key=lambda x: len(x[0]), reverse=True)
+        for wrong, correct in sorted_corrections:
             text = text.replace(wrong, correct)
+            
         return text.strip()
 
-    def _detect_sections(self, text: str) -> List[Dict[str, Any]]:
-        """Разбивает текст на секции по заголовкам"""
-        if not text:
-            return [{"title": "", "text": text}]
-        
-        sections = []
-        markers = self.section_markers.get("headers", [r"^\d+\.\s+[А-ЯA-Z]"])
-        
-        # Если маркеров нет, возвращаем весь текст как одну секцию
-        if not markers:
-            return [{"title": "Весь документ", "text": text}]
-        
-        combined = "|".join(f"({m})" for m in markers)
-        parts = re.split(f"(?={combined})", text, flags=re.MULTILINE)
+    def extract_entities(self, text: str) -> Dict[str, Any]:
+        """Извлекает ВСЕ сущности из текста чанка"""
+        entities = {
+            "protections": [],
+            "equipment": [],
+            "voltages": [],
+            "relays": [],
+            "settings": {},
+            "standards": [],
+            "doc_type": "technical_documentation"
+        }
 
-        current_title = "Введение"
-        for part in parts:
-            if not part or not part.strip():
-                continue
-            is_header = False
-            for marker in markers:
-                if re.match(marker, part.strip()):
-                    current_title = part.strip()[:100]
-                    is_header = True
-                    break
-            if not is_header and part.strip():
-                sections.append({
-                    "title": current_title,
-                    "text": part.strip()
+        # Защиты
+        for item in self.protection_patterns:
+            matches = item["pattern"].findall(text)
+            if matches:
+                name = item["meta"].get("name", "Защита")
+                entities["protections"].append(name)
+
+        # Оборудование
+        for item in self.equipment_patterns:
+            match = item["pattern"].search(text)
+            if match:
+                entities["equipment"].append({
+                    "text": match.group(0),
+                    "type": item["meta"].get("type"),
+                    "label": item["meta"].get("label")
                 })
 
-        return sections if sections else [{"title": "Весь документ", "text": text}]
-
-    def extract_metadata_from_text(self, text: str) -> Dict[str, str]:
-        if not text:
-            return {}
-            
-        metadata = {}
-
-        # Извлечение защит
-        for key, pattern in self.protection_patterns.items():
-            matches = re.findall(pattern, text)
+        # Напряжение
+        for item in self.voltage_patterns:
+            matches = item["pattern"].findall(text)
             if matches:
-                metadata.setdefault("protection_names", []).extend(matches)
+                entities["voltages"].extend(matches)
 
-        if "protection_names" in metadata:
-            metadata["protection_names"] = list(dict.fromkeys(metadata["protection_names"]))
-            metadata["protection_name"] = metadata["protection_names"][0]
-
-        # Извлечение оборудования
-        for key, pattern in self.equipment_patterns.items():
-            match = re.search(pattern, text, re.IGNORECASE)
+        # Реле и панели
+        for item in self.relay_patterns:
+            match = item["pattern"].search(text)
             if match:
-                metadata["equipment"] = match.group(0)
-                metadata["equipment_type"] = key
-                break
+                entities["relays"].append({
+                    "text": match.group(0),
+                    "type": item["meta"].get("type")
+                })
 
-        # Извлечение уставок
-        for key, pattern in self.setting_patterns.items():
-            matches = re.findall(pattern, text)
-            if matches:
-                metadata[key] = matches[0] if len(matches) == 1 else matches
-
-        # Извлечение стандартов
-        for pattern in self.standard_patterns:
-            match = re.search(pattern, text)
+        # Уставки
+        for item in self.setting_patterns:
+            match = item["pattern"].search(text)
             if match:
-                metadata["document_standard"] = match.group(0)
-                break
+                field = item["meta"]["field"]
+                entities["settings"][field] = match.group(1)
 
-        # Определение типа документа
+        # Стандарты
+        for item in self.standard_patterns:
+            match = item["pattern"].search(text)
+            if match:
+                entities["standards"].append(match.group(0))
+
+        # Тип документа
         text_lower = text.lower()
         scores = {}
         for doc_type, keywords in self.doc_type_keywords.items():
             score = sum(1 for kw in keywords if kw.lower() in text_lower)
             if score > 0:
                 scores[doc_type] = score
-
         if scores:
-            metadata["doc_type"] = max(scores, key=scores.get)
-        else:
-            metadata["doc_type"] = "technical_documentation"
+            entities["doc_type"] = max(scores, key=scores.get)
 
-        return metadata
+        # Дедупликация
+        entities["protections"] = list(set(entities["protections"]))
+        entities["voltages"] = list(set(entities["voltages"]))
+        entities["standards"] = list(set(entities["standards"]))
+        
+        return entities
 
-    def extract_text_from_pdf(self, pdf_path: str) -> Dict[str, Any]:
-        """Извлечение текста из PDF с сохранением структуры"""
-        result = {
-            'full_text': '',
-            'pages': [],
-            'metadata': {
-                'file_name': Path(pdf_path).name,
-                'file_size': os.path.getsize(pdf_path) if os.path.exists(pdf_path) else 0,
-                'num_pages': 0,
-                'import_date': datetime.now().isoformat(),
-                'source': pdf_path
-            }
-        }
-
-        try:
-            with pdfplumber.open(pdf_path) as pdf:
-                result['metadata']['num_pages'] = len(pdf.pages)
-                
-                # Собираем текст со всех страниц
-                all_text = []
-                for page_num, page in enumerate(pdf.pages, 1):
-                    page_text = page.extract_text() or ''
-                    page_text = self._clean_text(page_text)
-                    if page_text:
-                        result['pages'].append({
-                            'page_num': page_num,
-                            'text': page_text,
-                            'tables': self._extract_tables(page)
-                        })
-                        all_text.append(page_text)
-
-                result['full_text'] = '\n\n'.join(all_text)
-
-                if pdf.metadata:
-                    result['metadata'].update({
-                        'title': pdf.metadata.get('Title', ''),
-                        'author': pdf.metadata.get('Author', ''),
-                        'subject': pdf.metadata.get('Subject', ''),
-                    })
-
-                return result
-
-        except Exception as e:
-            print(f"❌ Ошибка при обработке PDF: {e}")
-            return self._extract_with_pypdf2(pdf_path)
-
-    def _extract_tables(self, page):
-        tables = []
-        try:
-            for table in page.extract_tables():
-                if table and len(table) > 1:
-                    table_text = self._table_to_text(table)
-                    tables.append(table_text)
-        except:
-            pass
-        return tables
-
-    def _table_to_text(self, table):
-        text_lines = []
-        for row in table:
-            if row and any(row):
-                row_text = ' | '.join([str(cell) if cell else '' for cell in row])
-                text_lines.append(row_text)
-        return '\n'.join(text_lines)
-
-    def _extract_with_pypdf2(self, pdf_path):
-        import PyPDF2
-        result = {
-            'full_text': '',
-            'pages': [],
-            'metadata': {'file_name': Path(pdf_path).name}
-        }
-
-        try:
-            with open(pdf_path, 'rb') as file:
-                reader = PyPDF2.PdfReader(file)
-                result['metadata']['num_pages'] = len(reader.pages)
-
-                all_text = []
-                for page_num, page in enumerate(reader.pages, 1):
-                    text = page.extract_text() or ''
-                    text = self._clean_text(text)
-                    if text:
-                        result['pages'].append({'page_num': page_num, 'text': text})
-                        all_text.append(text)
-
-                result['full_text'] = '\n\n'.join(all_text)
-        except Exception as e:
-            print(f"❌ Ошибка PyPDF2: {e}")
-            result['full_text'] = ""
-
-        return result
-
-    def extract_text_from_txt(self, txt_path: str) -> Dict[str, Any]:
-        result = {
-            'full_text': '',
-            'metadata': {
-                'file_name': Path(txt_path).name,
-                'file_size': os.path.getsize(txt_path) if os.path.exists(txt_path) else 0,
-                'num_pages': 1,
-                'import_date': datetime.now().isoformat(),
-                'source': txt_path
-            }
-        }
-
-        encodings = ['utf-8', 'cp1251', 'latin-1', 'utf-16']
-        for enc in encodings:
-            try:
-                with open(txt_path, 'r', encoding=enc) as f:
-                    content = f.read()
-                    result['full_text'] = self._clean_text(content)
-                result['metadata']['encoding'] = enc
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise ValueError(f"Не удалось определить кодировку файла: {txt_path}")
-
-        return result
-
-    def extract_text_from_docx(self, docx_path: str) -> Dict[str, Any]:
-        try:
-            from docx import Document
-        except ImportError:
-            raise ImportError("Для импорта DOCX установите: pip install python-docx")
-
-        doc = Document(docx_path)
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        full_text = '\n'.join(paragraphs)
-
-        result = {
-            'full_text': self._clean_text(full_text),
-            'metadata': {
-                'file_name': Path(docx_path).name,
-                'file_size': os.path.getsize(docx_path) if os.path.exists(docx_path) else 0,
-                'num_pages': len(doc.sections),
-                'import_date': datetime.now().isoformat(),
-                'source': docx_path
-            }
-        }
-
-        try:
-            core_props = doc.core_properties
-            result['metadata'].update({
-                'title': core_props.title or '',
-                'author': core_props.author or '',
-                'subject': core_props.subject or '',
-            })
-        except:
-            pass
-
-        return result
-
-    def chunk_document(self, text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Умное разбиение документа на чанки"""
-        if not text:
+    def chunk_document(self, text: str, base_metadata: Dict) -> List[Dict]:
+        """Разбиение на чанки с обогащением метаданными"""
+        if not text or len(text) < 50:
             return []
-
-        # Если текст короткий, создаем один чанк
-        if len(text) < self.chunk_size:
-            return [self._make_chunk(text, metadata, "Весь документ", 0, 1)]
 
         chunks = []
-        
-        # Сначала пытаемся разбить по секциям
-        sections = self._detect_sections(text)
-        
-        if len(sections) > 1:
-            for section in sections:
-                section_title = section["title"]
-                section_text = section["text"]
-                
-                if not section_text or len(section_text) < 20:
-                    continue
-                
-                if len(section_text) <= self.chunk_size:
-                    chunks.append(self._make_chunk(
-                        f"Раздел: {section_title}\n{section_text}",
-                        metadata, section_title, len(chunks), 0
-                    ))
-                else:
-                    # Разбиваем большую секцию на подчанки
-                    sub_chunks = self.text_splitter.split_text(section_text)
-                    for i, sub_chunk in enumerate(sub_chunks):
-                        if sub_chunk and len(sub_chunk) > 20:
-                            contextualized = f"Документ: {metadata.get('file_name', 'unknown')}\n"
-                            if section_title:
-                                contextualized += f"Раздел: {section_title}\n"
-                            contextualized += f"Часть {i+1}/{len(sub_chunks)}:\n{sub_chunk}"
-                            chunks.append(self._make_chunk(
-                                contextualized, metadata, section_title, i, len(sub_chunks)
-                            ))
-        else:
-            # Если секций нет, используем обычный сплиттер
-            raw_chunks = self.text_splitter.split_text(text)
-            for i, chunk in enumerate(raw_chunks):
-                if chunk and len(chunk) > 20:
-                    contextualized = f"Документ: {metadata.get('file_name', 'unknown')}\n"
-                    contextualized += f"Фрагмент {i+1}/{len(raw_chunks)}:\n{chunk}"
-                    chunks.append(self._make_chunk(
-                        contextualized, metadata, "Весь документ", i, len(raw_chunks)
-                    ))
+        raw_chunks = self.text_splitter.split_text(text)
 
-        # Фильтруем None и пустые чанки
-        chunks = [c for c in chunks if c is not None and c.get('text') and len(c.get('text', '')) > 20]
-        
+        for i, chunk_text in enumerate(raw_chunks):
+            if len(chunk_text.strip()) < 20:
+                continue
+                
+            # Извлекаем сущности конкретно для этого чанка
+            entities = self.extract_entities(chunk_text)
+            
+            # Формируем метаданные для Zvec
+            chunk_meta = {
+                **base_metadata,
+                "chunk_index": i,
+                "total_chunks": len(raw_chunks),
+                "doc_type": entities["doc_type"],
+                "protection_names": entities["protections"],
+                "equipment_names": [e["text"] for e in entities["equipment"]],
+                "voltage_levels": entities["voltages"],
+                "relay_types": [r["text"] for r in entities["relays"]],
+                "standards": entities["standards"],
+                **entities["settings"]
+            }
+
+            chunks.append({
+                "text": chunk_text,
+                "metadata": chunk_meta,
+                "entities": entities  # Сохраняем для построения графа
+            })
+
         return chunks
 
-    def _make_chunk(self, text: str, metadata: Dict, section: str, idx: int, total: int) -> Dict:
-        if not text or len(text) < 10:
-            return None
-            
-        chunk_id = f"{metadata.get('file_name', 'doc')}_chunk_{idx}_{hashlib.md5(text.encode()).hexdigest()[:8]}"
-        return {
-            'text': text,
-            'metadata': {
-                'doc_id': chunk_id,
-                'doc_type': metadata.get('doc_type', 'document'),
-                'chunk_index': idx,
-                'total_chunks': total,
-                'source_file': metadata.get('file_name', 'unknown'),
-                'section': section,
-                'protection_name': metadata.get('protection_name', ''),
-                'equipment_name': metadata.get('equipment', ''),
-                'timestamp': datetime.now().isoformat(),
-                **metadata
-            }
-        }
-
-    def _check_agent(self):
-        if not self.agent:
-            raise ValueError("Агент не инициализирован.")
-        if not hasattr(self.agent, 'v_store') or self.agent.v_store is None:
-            raise ValueError("VectorStore агента не инициализирован.")
-
-    def _chunk_and_index(self, text: str, metadata: Dict[str, Any]) -> List[str]:
-        """Разбивает текст на чанки и добавляет в векторную базу"""
-        try:
-            self._check_agent()
-        except ValueError as e:
-            print(f"❌ {e}")
-            return []
-
-        if not text or len(text.strip()) < 50:
-            print("⚠️ Документ содержит мало текста или не распознан")
-            return []
-
-        chunks = self.chunk_document(text, metadata)
-        if not chunks:
-            print("⚠️ Не удалось создать чанки из документа")
-            return []
-
-        print(f"📊 Создано {len(chunks)} чанков")
-
-        added_ids = []
-        total_chunks = len(chunks)
+    def build_graph_relations(self, chunks: List[Dict], source_doc: str):
+        """Строит связи для Neo4j на основе извлеченных сущностей"""
+        relations = []
         
-        for i, chunk in enumerate(chunks):
-            if chunk is None:
-                continue
-            try:
-                doc_id = self.agent.v_store.add_document(chunk['text'], chunk['metadata'])
-                if doc_id:
-                    added_ids.append(doc_id)
-                    if (i + 1) % 50 == 0:
-                        print(f"  Прогресс: {i+1}/{total_chunks}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении чанка {i}: {e}")
-                continue
-
-        return added_ids
-
-    # ==================== УНИВЕРСАЛЬНЫЕ МЕТОДЫ ИМПОРТА ====================
-
-    def import_pdf(self, pdf_path: str, agent=None) -> List[str]:
-        if agent:
-            self.agent = agent
-        
-        if not os.path.exists(pdf_path):
-            print(f"❌ Файл не найден: {pdf_path}")
-            return []
-
-        try:
-            print(f"📄 Обработка PDF: {pdf_path}")
-            pdf_data = self.extract_text_from_pdf(pdf_path)
+        for chunk in chunks:
+            ents = chunk["entities"]
             
-            if not pdf_data or not pdf_data.get('full_text'):
-                print(f"⚠️ Не удалось извлечь текст из {pdf_path}")
-                return []
+            # Связь: Защита -> Оборудование
+            for prot in ents["protections"]:
+                for eq in ents["equipment"]:
+                    relations.append({
+                        "start": {"label": "Protection", "key": "name", "value": prot},
+                        "end": {"label": "Equipment", "key": "name", "value": eq["text"]},
+                        "type": "PROTECTS",
+                        "source": source_doc
+                    })
+                    
+            # Связь: Защита -> Напряжение
+            for prot in ents["protections"]:
+                for volt in ents["voltages"]:
+                    relations.append({
+                        "start": {"label": "Protection", "key": "name", "value": prot},
+                        "end": {"label": "VoltageLevel", "key": "label", "value": f"{volt} кВ"},
+                        "type": "APPLIES_TO_VOLTAGE",
+                        "source": source_doc
+                    })
 
-            full_text = pdf_data['full_text']
-            print(f"📝 Извлечено {len(full_text)} символов текста")
+            # Связь: Документ -> Стандарт
+            for std in ents["standards"]:
+                relations.append({
+                    "start": {"label": "Document", "key": "title", "value": source_doc},
+                    "end": {"label": "Standard", "key": "code", "value": std},
+                    "type": "COMPLIES_WITH",
+                    "source": source_doc
+                })
 
-            metadata = self.extract_metadata_from_text(full_text)
-            metadata.update(pdf_data['metadata'])
-            
-            added_ids = self._chunk_and_index(full_text, metadata)
-            print(f"✅ Импортировано {len(added_ids)} чанков из {pdf_path}")
-            return added_ids
-        except Exception as e:
-            print(f"❌ Ошибка при импорте PDF {pdf_path}: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
+        self.graph_relations_buffer.extend(relations)
+        return relations
 
-    def import_txt(self, txt_path: str, agent=None) -> List[str]:
-        if agent:
-            self.agent = agent
-            
-        if not os.path.exists(txt_path):
-            print(f"❌ Файл не найден: {txt_path}")
-            return []
+    def export_neo4j_json(self, output_path: str):
+        """Экспортирует накопленные связи в формат для Neo4j"""
+        unique_rels = []
+        seen = set()
+        for r in self.graph_relations_buffer:
+            key = f"{r['start']['value']}|{r['type']}|{r['end']['value']}"
+            if key not in seen:
+                seen.add(key)
+                unique_rels.append({"type": "relationship", **r})
+                
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(unique_rels, f, ensure_ascii=False, indent=2)
+        print(f"✅ Экспортировано {len(unique_rels)} связей в {output_path}")
 
-        try:
-            print(f"📄 Обработка TXT: {txt_path}")
-            txt_data = self.extract_text_from_txt(txt_path)
-            
-            if not txt_data or not txt_data.get('full_text'):
-                print(f"⚠️ Не удалось извлечь текст из {txt_path}")
-                return []
-
-            full_text = txt_data['full_text']
-            print(f"📝 Извлечено {len(full_text)} символов текста")
-
-            metadata = self.extract_metadata_from_text(full_text)
-            metadata.update(txt_data['metadata'])
-            metadata['doc_type'] = metadata.get('doc_type', 'text')
-            
-            added_ids = self._chunk_and_index(full_text, metadata)
-            print(f"✅ Импортировано {len(added_ids)} чанков из {txt_path}")
-            return added_ids
-        except Exception as e:
-            print(f"❌ Ошибка при импорте TXT {txt_path}: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
-
-    def import_docx(self, docx_path: str, agent=None) -> List[str]:
-        if agent:
-            self.agent = agent
-            
-        if not os.path.exists(docx_path):
-            print(f"❌ Файл не найден: {docx_path}")
-            return []
-
-        try:
-            print(f"📄 Обработка DOCX: {docx_path}")
-            docx_data = self.extract_text_from_docx(docx_path)
-            
-            if not docx_data or not docx_data.get('full_text'):
-                print(f"⚠️ Не удалось извлечь текст из {docx_path}")
-                return []
-
-            full_text = docx_data['full_text']
-            print(f"📝 Извлечено {len(full_text)} символов текста")
-
-            metadata = self.extract_metadata_from_text(full_text)
-            metadata.update(docx_data['metadata'])
-            metadata['doc_type'] = metadata.get('doc_type', 'docx')
-            
-            added_ids = self._chunk_and_index(full_text, metadata)
-            print(f"✅ Импортировано {len(added_ids)} чанков из {docx_path}")
-            return added_ids
-        except Exception as e:
-            print(f"❌ Ошибка при импорте DOCX {docx_path}: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
-
+    # === Методы интеграции с агентом/Zvec ===
+    
     def import_file(self, file_path: str, agent=None) -> List[str]:
-        """Универсальный метод импорта файла. Всегда возвращает список."""
         if agent:
             self.agent = agent
-
+            
         if not os.path.exists(file_path):
             print(f"❌ Файл не найден: {file_path}")
             return []
 
-        path = Path(file_path)
-        ext = path.suffix.lower()
+        print(f"📄 Обработка: {file_path}")
         
-        try:
-            if ext == '.pdf':
-                return self.import_pdf(file_path)
-            elif ext in ('.txt', '.text'):
-                return self.import_txt(file_path)
-            elif ext == '.docx':
-                return self.import_docx(file_path)
-            else:
-                print(f"❌ Неподдерживаемый формат '{ext}'.")
-                return []
-        except Exception as e:
-            print(f"❌ Ошибка при импорте {file_path}: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
-
-    def import_folder(self, folder_path: str, pattern: str = "*", agent=None) -> Dict[str, List[str]]:
-        if agent:
-            self.agent = agent
-            
-        results = {}
-        folder = Path(folder_path)
+        # 1. Извлечение текста (упрощено для примера)
+        text = ""
+        ext = Path(file_path).suffix.lower()
+        if ext == '.pdf':
+            with pdfplumber.open(file_path) as pdf:
+                pages = [p.extract_text() or "" for p in pdf.pages]
+                text = "\n\n".join(pages)
+        elif ext == '.txt':
+            with open(file_path, 'r', encoding='utf-8') as f:
+                text = f.read()
+                
+        text = self._clean_text(text)
         
-        if not folder.exists():
-            print(f"❌ Папка не найдена: {folder_path}")
-            return results
-
-        if pattern == "*":
-            files = []
-            for ext in self.SUPPORTED_EXTENSIONS:
-                files.extend(folder.glob(f"*{ext}"))
-            files = list(dict.fromkeys(files))
-        else:
-            files = list(folder.glob(pattern))
-
-        print(f"📁 Найдено {len(files)} файлов в {folder_path}")
+        # 2. Чанкинг и извлечение сущностей
+        base_meta = {"source_file": Path(file_path).name}
+        chunks = self.chunk_document(text, base_meta)
         
-        for file_path in files:
-            if file_path.suffix.lower() not in self.SUPPORTED_EXTENSIONS:
-                continue
-            try:
-                doc_ids = self.import_file(str(file_path))
-                results[str(file_path)] = doc_ids if doc_ids is not None else []
-            except Exception as e:
-                print(f"❌ Ошибка при импорте {file_path}: {e}")
-                results[str(file_path)] = []
-        return results
-
-    def set_agent(self, agent):
-        """Обновление ссылки на агента"""
-        self.agent = agent
-        print("✅ Ссылка на агента обновлена в импортере")
-
-
-# ============================================================
-# STREAMLIT HELPER
-# ============================================================
-
-def import_uploaded_file(agent, uploaded_file, thesaurus_path=None):
-    """Импорт загруженного файла в Streamlit. Всегда возвращает список."""
-    import tempfile
-    
-    if agent is None:
-        print("❌ Агент не инициализирован")
-        return []
-    
-    if uploaded_file is None:
-        print("❌ Файл не загружен")
-        return []
-    
-    importer = PDFImporter(agent=agent, thesaurus_path=thesaurus_path)
-    
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(uploaded_file.name).suffix) as tmp_file:
-        tmp_file.write(uploaded_file.getvalue())
-        tmp_path = tmp_file.name
-    
-    try:
-        doc_ids = importer.import_file(tmp_path)
-        return doc_ids if doc_ids is not None else []
-    except Exception as e:
-        print(f"❌ Ошибка при импорте: {e}")
-        import traceback
-        traceback.print_exc()
-        return []
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        # 3. Построение графа
+        self.build_graph_relations(chunks, Path(file_path).name)
+        
+        # 4. Индексация в Zvec (если есть агент)
+        added_ids = []
+        if self.agent and hasattr(self.agent, 'v_store'):
+            for chunk in chunks:
+                try:
+                    doc_id = self.agent.v_store.add_document(chunk['text'], chunk['metadata'])
+                    if doc_id:
+                        added_ids.append(doc_id)
+                except Exception as e:
+                    print(f"⚠️ Ошибка индексации: {e}")
+                    
+        print(f"✅ Обработано {len(chunks)} чанков, найдено {len(self.graph_relations_buffer)} связей")
+        return added_ids
 
 
-# ============================================================
-# УЛУЧШЕННЫЙ АГЕНТ ДЛЯ ИМПОРТА
-# ============================================================
-
-class EnhancedRelayAgent:
-    def __init__(self, use_gpu=False, force_recreate=False, thesaurus_path=None):
-        from agent import RelayAgent
-        self.base_agent = RelayAgent(use_gpu=use_gpu, force_recreate=force_recreate)
-        self.importer = PDFImporter(agent=self.base_agent, thesaurus_path=thesaurus_path)
-        self.last_imports = []
-
-    def import_pdf(self, pdf_path: str) -> List[str]:
-        doc_ids = self.importer.import_pdf(pdf_path, agent=self.base_agent)
-        if doc_ids:
-            self.last_imports.extend(doc_ids)
-        return doc_ids or []
-
-    def import_txt(self, txt_path: str) -> List[str]:
-        doc_ids = self.importer.import_txt(txt_path, agent=self.base_agent)
-        if doc_ids:
-            self.last_imports.extend(doc_ids)
-        return doc_ids or []
-
-    def import_docx(self, docx_path: str) -> List[str]:
-        doc_ids = self.importer.import_docx(docx_path, agent=self.base_agent)
-        if doc_ids:
-            self.last_imports.extend(doc_ids)
-        return doc_ids or []
-
-    def import_file(self, file_path: str) -> List[str]:
-        doc_ids = self.importer.import_file(file_path, agent=self.base_agent)
-        if doc_ids:
-            self.last_imports.extend(doc_ids)
-        return doc_ids or []
-
-    def import_pdfs_from_folder(self, folder_path: str) -> Dict[str, List[str]]:
-        results = self.importer.import_folder(folder_path, pattern="*.pdf", agent=self.base_agent)
-        for doc_ids in results.values():
-            if doc_ids:
-                self.last_imports.extend(doc_ids)
-        return results
-
-    def import_folder(self, folder_path: str) -> Dict[str, List[str]]:
-        results = self.importer.import_folder(folder_path, agent=self.base_agent)
-        for doc_ids in results.values():
-            if doc_ids:
-                self.last_imports.extend(doc_ids)
-        return results
-
-    def ask(self, question: str, top_k=5):
-        return self.base_agent.ask(question, top_k=top_k)
-
-    def close(self):
-        if hasattr(self, 'base_agent'):
-            self.base_agent.close()
-
-
+# === Пример использования ===
 if __name__ == "__main__":
-    print("=" * 60)
-    print("🧪 Тестирование PDFImporter")
-    print("=" * 60)
+    importer = EnhancedRZAImporter(chunk_size=800)
     
-    test_file = "bibl_rza.pdf"
-    if os.path.exists(test_file):
-        importer = PDFImporter(chunk_size=800, chunk_overlap=100)
-        result = importer.import_file(test_file)
-        print(f"\n✅ Результат: {len(result) if result else 0} чанков")
-        print(f"Тип результата: {type(result)}")
-        if result:
-            print(f"Первый чанк: {result[0][:50]}...")
-    else:
-        print(f"⚠️ Файл {test_file} не найден")
+    # Импорт книги
+    if os.path.exists("bibl-rza.pdf"):
+        importer.import_file("bibl-rza.pdf")
+        
+    # Экспорт графа
+    importer.export_neo4j_json("neo4j_rza_relations.json")
