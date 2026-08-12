@@ -1,0 +1,25 @@
+docker run -d \
+  --name neo4j-relay \
+  -p 7474:7474 \
+  -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/admin123 \
+  -e NEO4J_PLUGINS='["apoc"]' \
+  -v neo4j_data:/data \
+  neo4j:latest
+
+
+  docker run -d --name neo4j-relay -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/Admin1976 -e NEO4J_PLUGINS=["apoc"] -v neo4j_data:/data neo4j:latest
+
+
+  # 1. Создаем том для данных Neo4j
+docker volume create neo4j-data
+
+# 2. Запускаем контейнер с подключенным томом
+docker run -d \
+  --name neo4j \
+  -p 7474:7474 -p 7687:7687 \
+  -v neo4j-data:/data \
+  -v neo4j-logs:/logs \
+  -v neo4j-import:/var/lib/neo4j/import \
+  -e NEO4J_AUTH=neo4j/Admin1976 \
+  neo4j:latest
